@@ -95,7 +95,18 @@ let
 
   nspawnExtraVethArgs = (name: cfg: "--network-veth-extra=${name}");
 
-  startScript = cfg: ''
+  containerNix = lib.modules.mapAttrsOfSubmodule (
+    _: { cfg, opt }: if opt.config.isDefined then cfg.config.nix else { }
+  ) options.containers;
+
+  # The host can't inspect the Nix settings of imperative, path or flake containers
+  # at evaluation time. Treating unknown settings as disabled would break builds
+  # in containers that rely on the host's Nix daemon.
+  bindNixDb = guestNix: config.nix.enable && (guestNix.enable or true);
+  bindNixSocket =
+    guestNix: bindNixDb guestNix && config.nix.daemon.enable && (guestNix.daemon.enable or true);
+
+  startScript = cfg: guestNix: ''
     # Declare root explicitly to avoid shellcheck warnings, it comes from the env
     declare root
 
@@ -202,12 +213,8 @@ let
       --notify-ready=yes \
       --kill-signal=SIGRTMIN+3 \
       --bind-ro=/nix/store:/nix/store$NIX_BIND_OPT \
-      ${optionalString config.nix.enable "--bind-ro=/nix/var/nix/db:/nix/var/nix/db$NIX_BIND_OPT"} \
-      ${
-        optionalString (
-          config.nix.enable && config.nix.daemon.enable
-        ) "--bind-ro=/nix/var/nix/daemon-socket:/nix/var/nix/daemon-socket$NIX_BIND_OPT"
-      } \
+      ${optionalString (bindNixDb guestNix) "--bind-ro=/nix/var/nix/db:/nix/var/nix/db$NIX_BIND_OPT"} \
+      ${optionalString (bindNixSocket guestNix) "--bind-ro=/nix/var/nix/daemon-socket:/nix/var/nix/daemon-socket$NIX_BIND_OPT"} \
       --bind="/nix/var/nix/profiles/per-container/$INSTANCE:/nix/var/nix/profiles$NIX_BIND_OPT" \
       --bind="/nix/var/nix/gcroots/per-container/$INSTANCE:/nix/var/nix/gcroots$NIX_BIND_OPT" \
       ${optionalString (!cfg.ephemeral) "--link-journal=try-guest"} \
@@ -1016,8 +1023,7 @@ in
 
           # Tested in: nixos/tests/containers-eval.nix
           mapper =
-            name:
-            { cfg, opt }:
+            name: cfg:
             optional (cfg.networkNamespace != null && (cfg.privateNetwork || cfg.interfaces != [ ]))
               "containers.${name}.networkNamespace is mutally exclusive to containers.${name}.privateNetwork and containers.${name}.interfaces."
             ++
@@ -1027,9 +1033,8 @@ in
               optional
                 (
                   !hostNixSocketEnabled
-                  && opt.config.isDefined
-                  && cfg.config.nix.enable
-                  && cfg.config.nix.daemon.enable
+                  && (containerNix.${name}.enable or false)
+                  && containerNix.${name}.daemon.enable
                 )
                 "${options.containers}.${strings.escapeNixIdentifier name} has nix.daemon.enable = true, but the host does not provide a nix daemon socket, as ${hostNixSocketIsDisabled}. Disable nix.daemon.enable in the container, or enable the daemon on the host.";
         in
@@ -1039,7 +1044,7 @@ in
             assertion = false;
             message = msg;
           }))
-          (lib.attrValues (lib.modules.mapAttrsOfSubmodule mapper options.containers))
+          (lib.mapAttrsToList mapper config.containers)
         );
     }
 
@@ -1064,7 +1069,7 @@ in
 
           preStart = preStartScript dummyConfig;
 
-          script = startScript dummyConfig;
+          script = startScript dummyConfig { };
 
           postStart = postStartScript dummyConfig;
 
@@ -1127,7 +1132,7 @@ in
                 in
                 recursiveUpdate unit {
                   preStart = preStartScript containerConfig;
-                  script = startScript containerConfig;
+                  script = startScript containerConfig containerNix.${name};
                   postStart = postStartScript containerConfig;
                   serviceConfig = serviceDirectives containerConfig;
                   unitConfig.RequiresMountsFor =

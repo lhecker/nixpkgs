@@ -61,7 +61,20 @@ let
       containers.foo.config = { };
     };
 
+    hostWithNix = nixos {
+      containers.noNix.config.nix.enable = false;
+      containers.noDaemon.config.nix.daemon.enable = false;
+    };
+
+    bindsNixPath =
+      name: path:
+      lib.hasInfix "/nix/var/nix/${path}" hostWithNix.config.systemd.services."container@${name}".script;
+
     result =
+      assert !bindsNixPath "noNix" "db";
+      assert !bindsNixPath "noNix" "daemon-socket";
+      assert bindsNixPath "noDaemon" "db";
+      assert !bindsNixPath "noDaemon" "daemon-socket";
       assert
         assertionMessages flakeContainerOnHostWithoutNix == [
           "containers.foo.flake is defined, so the container is built with nix on the host, but nix.enable is disabled"
